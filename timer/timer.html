@@ -151,7 +151,7 @@ kbd{display:inline-block;min-width:34px;text-align:center;padding:3px 8px;border
         <div class="row"><label for="vol">Volume</label><input id="vol" type="range" min="0" max="100" value="70"></div>
         <div class="row"><label class="toggle"><input id="notify" type="checkbox"> Desktop notification</label></div>
         <button class="btn2" id="test">Play test sound</button>
-        <p class="note">The alarm repeats until you stop or snooze it (it gives up after 5 minutes).</p>
+        <p class="note">The alarm rings for 1 minute, then stops by itself. You can stop or snooze it sooner.</p>
       </div>
     </section>
     <section>
@@ -189,6 +189,8 @@ const DEFAULT = qs > 0 ? Math.round(qs * 60) : 90 * 60;
 
 let S = { total: DEFAULT, remaining: DEFAULT, endAt: null, label: "", sound: "chime", vol: 70, notify: false, history: [] };
 let tickId = null, ringId = null, ringStop = null, ctx = null;
+let scheduled = [], preAt = null, autoNote = false;
+const RING_SEC = 60, GAP = 1.6;
 
 const save = () => { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} };
 const load = () => { try { return JSON.parse(localStorage.getItem(KEY)) || null; } catch (e) { return null; } };
@@ -220,14 +222,29 @@ function tone(c, freq, type, start, dur, peak) {
   g.gain.exponentialRampToValueAtTime(peak, start + 0.01);
   g.gain.exponentialRampToValueAtTime(0.0001, start + dur);
   o.connect(g).connect(c.destination); o.start(start); o.stop(start + dur + 0.05);
+  scheduled.push(o);
+  o.onended = () => { const i = scheduled.indexOf(o); if (i >= 0) scheduled.splice(i, 1); };
 }
-function play(kind) {
+function play(kind, at) {
   const c = audio(); if (!c) return;
-  const v = Math.max(0.0002, (S.vol / 100) * 0.5), t = c.currentTime + 0.02;
+  const v = Math.max(0.0002, (S.vol / 100) * 0.5), t = at ?? c.currentTime + 0.02;
   if (kind === "chime") [1047, 1319, 1568].forEach((f, i) => tone(c, f, "sine", t + i * 0.18, 0.9, v));
   else if (kind === "beep") [0, 0.25, 0.5].forEach((d) => tone(c, 880, "square", t + d, 0.18, v * 0.5));
   else if (kind === "bell") { tone(c, 660, "triangle", t, 1.4, v); tone(c, 1320, "sine", t, 1.0, v * 0.4); }
   else for (let i = 0; i < 4; i++) tone(c, 2000, "square", t + i * 0.12, 0.07, v * 0.35);
+}
+
+/* The alarm is scheduled on the audio clock when the timer starts, because
+   browsers throttle JS timers in background tabs (up to once a minute). */
+function cancelAlarm() {
+  scheduled.forEach((o) => { try { o.stop(0); } catch (e) {} try { o.disconnect(); } catch (e) {} });
+  scheduled = []; preAt = null;
+}
+function scheduleAlarm() {
+  cancelAlarm();
+  const c = audio(); if (!c || !running()) return;
+  preAt = c.currentTime + Math.max(0, left());
+  for (let x = 0; x < RING_SEC; x += GAP) play(S.sound, preAt + x);
 }
 
 /* ---------- Rendering ---------- */
@@ -237,7 +254,7 @@ function render() {
   $("arc").style.strokeDashoffset = String(100 * (1 - frac));
   const ringing = !!ringId;
   $("start").textContent = running() ? "Pause" : (S.remaining < S.total && S.remaining > 0 ? "Resume" : "Start");
-  $("status").textContent = ringing ? "Time's up!" : running() ? "Running" : (S.remaining < S.total && S.remaining > 0 ? "Paused" : `Set to ${human(S.total)}`);
+  $("status").textContent = ringing ? "Time's up!" : running() ? "Running" : autoNote ? "Alarm stopped after 1 minute" : (S.remaining < S.total && S.remaining > 0 ? "Paused" : `Set to ${human(S.total)}`);
   $("ends").textContent = running() ? `Ends at ${clock(S.endAt)}` : ringing ? "Time's up" : "Ready when you are";
   document.title = ringing ? "Time's up! – 90-minute timer" : running() ? `${fmt(l)} – ${S.label || "Timer"}` : "90-minute timer";
   document.querySelectorAll("#presets button").forEach((b) => b.setAttribute("aria-pressed", String(+b.dataset.sec === S.total)));
@@ -262,9 +279,9 @@ function start() {
   stopAlarm();
   if (S.remaining <= 0) S.remaining = S.total;
   S.endAt = Date.now() + S.remaining * 1000;
-  loop(); save(); render();
+  scheduleAlarm(); loop(); save(); render();
 }
-function pause() { if (!running()) return; S.remaining = Math.max(0, left()); S.endAt = null; clearInterval(tickId); save(); render(); }
+function pause() { if (!running()) return; cancelAlarm(); S.remaining = Math.max(0, left()); S.endAt = null; clearInterval(tickId); save(); render(); }
 function toggle() { running() ? pause() : start(); }
 function reset() { clearInterval(tickId); stopAlarm(); S.endAt = null; S.remaining = S.total; save(); render(); }
 function setTotal(sec) {
@@ -275,7 +292,8 @@ function setTotal(sec) {
 }
 function addTime(sec) {
   if (ringId) { stopAlarm(); S.total = sec; S.remaining = sec; start(); return; }
-  if (running()) S.endAt += sec * 1000; else S.remaining += sec;
+  autoNote = false;
+  if (running()) { S.endAt += sec * 1000; scheduleAlarm(); } else S.remaining += sec;
   S.total += sec; save(); render();
 }
 function finish() {
@@ -283,22 +301,27 @@ function finish() {
   S.history.push({ day: today(), at: Date.now(), sec: S.total, label: S.label });
   S.history = S.history.slice(-200);
   S.endAt = null; S.remaining = 0; save();
-  ringId = setInterval(() => { play(S.sound); $("hero").classList.toggle("flash"); }, 1600);
-  play(S.sound);
-  ringStop = setTimeout(stopAlarm, 5 * 60 * 1000);
+  // Use the sound already scheduled on the audio clock if it is playing (or about to);
+  // otherwise (audio blocked, or the clock paused while the computer slept) play it live.
+  const c = ctx, pre = preAt !== null && c && c.state === "running" && c.currentTime >= preAt - 1;
+  const elapsed = pre ? Math.max(0, c.currentTime - preAt) : 0;
+  if (!pre) { cancelAlarm(); play(S.sound); }
+  ringId = setInterval(() => { if (!pre) play(S.sound); $("hero").classList.toggle("flash"); }, GAP * 1000);
+  ringStop = setTimeout(() => stopAlarm(true), Math.max(0, RING_SEC - elapsed) * 1000);
   $("hero").classList.add("ring-on");
   if (S.notify && "Notification" in window && Notification.permission === "granted") {
     try { new Notification("Time's up!", { body: `${S.label || "Your timer"} (${human(S.total)}) has finished.` }); } catch (e) {}
   }
   render(); renderHist(); $("stop").focus();
 }
-function stopAlarm() {
+function stopAlarm(auto) {
+  cancelAlarm(); autoNote = auto === true;
   clearInterval(ringId); clearTimeout(ringStop); ringId = null;
   $("hero").classList.remove("ring-on", "flash");
   if (S.remaining <= 0 && !running()) S.remaining = S.total;
   render();
 }
-function snooze() { stopAlarm(); S.endAt = Date.now() + 300 * 1000; S.remaining = 300; loop(); save(); render(); }
+function snooze() { stopAlarm(); S.endAt = Date.now() + 300 * 1000; S.remaining = 300; scheduleAlarm(); loop(); save(); render(); }
 function full() {
   try { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen().catch(() => {}); } catch (e) {}
 }
@@ -314,14 +337,14 @@ $("customForm").onsubmit = (e) => {
 document.querySelectorAll("[data-add]").forEach((b) => (b.onclick = () => addTime(+b.dataset.add)));
 $("start").onclick = toggle;
 $("reset").onclick = reset;
-$("stop").onclick = stopAlarm;
+$("stop").onclick = () => stopAlarm();
 $("snooze").onclick = snooze;
 $("full").onclick = full;
 $("test").onclick = () => play(S.sound);
 $("label").oninput = (e) => { S.label = e.target.value; save(); };
-$("sound").onchange = (e) => { S.sound = e.target.value; save(); play(S.sound); };
+$("sound").onchange = (e) => { S.sound = e.target.value; save(); if (running()) scheduleAlarm(); play(S.sound); };
 $("vol").oninput = (e) => { S.vol = +e.target.value; save(); };
-$("vol").onchange = () => play(S.sound);
+$("vol").onchange = () => { if (running()) scheduleAlarm(); play(S.sound); };
 $("notify").onchange = async (e) => {
   S.notify = e.target.checked;
   if (S.notify) {
@@ -334,7 +357,10 @@ $("notify").onchange = async (e) => {
   save();
 };
 $("clearHist").onclick = () => { S.history = S.history.filter((h) => h.day !== today()); save(); renderHist(); };
-document.addEventListener("pointerdown", audio, { once: true });
+document.addEventListener("pointerdown", () => {
+  // After a reload the audio is locked until the first tap: unlock it and re-schedule the alarm.
+  const c = audio(); if (c) c.resume().then(() => { if (running()) scheduleAlarm(); }).catch(() => {});
+}, { once: true });
 document.addEventListener("keydown", (e) => {
   if (e.target.matches("input, select, textarea") || e.metaKey || e.ctrlKey || e.altKey) return;
   const k = e.key.toLowerCase();
@@ -350,7 +376,7 @@ function boot(data) {
   if (saved && !(qs > 0)) S = Object.assign(S, saved);
   $("label").value = S.label; $("sound").value = S.sound; $("vol").value = S.vol; $("notify").checked = S.notify;
   $("ch").value = Math.floor(S.total / 3600); $("cm").value = Math.floor(S.total % 3600 / 60); $("cs").value = S.total % 60;
-  if (running()) { if (left() <= 0) finish(); else loop(); }
+  if (running()) { if (left() <= 0) finish(); else { scheduleAlarm(); loop(); } }
   render(); renderHist();
 }
 const hot = window.claude && window.claude.hot;

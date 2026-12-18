@@ -6,7 +6,8 @@ Usage:
     python timer.py --minutes 25   # custom length
     python timer.py --seconds 5    # quick test
 
-Press Ctrl+C to quit (or to silence the alarm).
+When time is up it beeps for 1 minute, then stops by itself.
+Press Ctrl+C to quit early (or to silence the alarm sooner).
 """
 
 import argparse
@@ -16,6 +17,8 @@ import shutil
 import subprocess
 import sys
 import time
+
+ALARM_SECONDS = 60
 
 
 def format_time(seconds: int) -> str:
@@ -63,10 +66,12 @@ def countdown(total_seconds: int) -> None:
 
 
 def alarm() -> None:
-    print("⏰ TIME'S UP! (press Ctrl+C to stop the alarm)")
-    while True:
+    print("⏰ TIME'S UP! (rings for 1 minute; press Ctrl+C to stop it sooner)")
+    end = time.monotonic() + ALARM_SECONDS
+    while time.monotonic() < end:
         beep()
         time.sleep(0.6)
+    print("Alarm stopped.")
 
 
 def main() -> None:
