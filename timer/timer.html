@@ -366,7 +366,7 @@ document.addEventListener("keydown", (e) => {
   const k = e.key.toLowerCase();
   if (k === " ") { e.preventDefault(); ringId ? stopAlarm() : toggle(); }
   else if (k === "r") reset();
-  else if (k === "s") stopAlarm();
+  else if (k === "s" && ringId) stopAlarm();
   else if (k === "+" || k === "=") addTime(60);
   else if (k === "f") full();
 });
